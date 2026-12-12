@@ -1,16 +1,46 @@
 import os
+import re
 from dotenv import load_dotenv
 
-load_dotenv()
+# Локальний .env не перекриває змінні середовища, передані платформою (Northflank)
+load_dotenv(override=False)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-DB_NAME = os.getenv("DATABASE_PATH", "unibridge.db")
 
-ADMIN_IDS = [
-    int(admin_id.strip())
-    for admin_id in os.getenv("ADMIN_IDS", "").split(",")
-    if admin_id.strip().isdigit()
-]
+def _clean_env(name: str, default: str = "") -> str:
+    val = os.getenv(name, default).strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1].strip()
+    return val
+
+
+def _parse_admin_ids() -> list[int]:
+    raw = _clean_env("ADMIN_IDS") or _clean_env("ADMIN_ID")
+    if not raw:
+        return []
+    tokens = re.split(r"[\s,;]+", raw.strip("[]()"))
+    ids: list[int] = []
+    for token in tokens:
+        if token.isdigit():
+            uid = int(token)
+            if uid not in ids:
+                ids.append(uid)
+    return ids
+
+
+def _resolve_db_path() -> str:
+    path = _clean_env("DATABASE_PATH", "unibridge.db") or "unibridge.db"
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    return path
+
+
+BOT_TOKEN = _clean_env("BOT_TOKEN")
+DB_NAME = _resolve_db_path()
+ADMIN_IDS = _parse_admin_ids()
+
+_raw_port = _clean_env("PORT")
+PORT: int | None = int(_raw_port) if _raw_port.isdigit() else None
 
 CATEGORIES = [
     "НМТ і вступ",
