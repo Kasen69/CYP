@@ -200,8 +200,7 @@ async def student_answer_question(callback: CallbackQuery, state: FSMContext) ->
     await state.set_state(StudentState.waiting_for_answer)
     await callback.message.answer(
         "Напиши відповідь одним повідомленням.\n"
-        "• тільки текст;\n"
-        "• від 20 до 3000 символів.\n"
+        "• тільки текст.\n"
         "Відповідай чесно і зі свого досвіду 🙂"
     )
     await callback.answer()
@@ -272,21 +271,15 @@ async def student_start_clarification(callback: CallbackQuery, state: FSMContext
     await state.update_data(clarify_ans_id=ans_id)
     await state.set_state(StudentState.waiting_for_clarification)
     await callback.message.answer(
-        f"Надішли виправлений текст відповіді на запитання №{row[0]} одним повідомленням (від 20 до 3000 символів)."
+        f"Надішли виправлений текст відповіді на запитання №{row[0]} одним повідомленням."
     )
     await callback.answer()
 
 
 def _validate_answer_text(message: Message) -> tuple[str | None, str | None]:
-    if not message.text:
+    if not message.text or not message.text.strip():
         return None, "Бот приймає лише текстові повідомлення. Напиши, будь ласка, текстом."
-    text = message.text.strip()
-    if len(text) < 20 or len(text) > 3000:
-        return (
-            None,
-            f"Відповідь має бути від 20 до 3000 символів. Зараз у ній {len(text)}. Спробуй ще раз.",
-        )
-    return text, None
+    return message.text.strip(), None
 
 
 @router.message(StudentState.waiting_for_answer)

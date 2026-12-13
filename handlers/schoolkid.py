@@ -6,7 +6,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from config import DB_NAME
-from database import check_question_spam, get_categories, get_effective_role, utc_now
+from database import get_categories, get_effective_role, update_user_nickname, utc_now
 from keyboards.inline import get_categories_keyboard
 from keyboards.reply import get_schoolkid_keyboard
 from services.workflow import notify_moderators_question
@@ -15,6 +15,7 @@ router = Router()
 
 
 class SchoolkidState(StatesGroup):
+    waiting_for_nickname = State()
     waiting_for_question = State()
     waiting_for_clarification = State()
 
@@ -68,7 +69,6 @@ async def schoolkid_choose_category(callback: CallbackQuery, state: FSMContext) 
         f"Категорія: {category} ✅\n"
         "Тепер напиши своє запитання одним повідомленням.\n"
         "• тільки текст;\n"
-        "• від 20 до 1000 символів;\n"
         "• одне запитання — одна тема."
     )
     await callback.answer()
@@ -100,21 +100,35 @@ async def schoolkid_start_clarification(callback: CallbackQuery, state: FSMConte
     await state.update_data(clarify_q_id=q_id)
     await state.set_state(SchoolkidState.waiting_for_clarification)
     await callback.message.answer(
-        f"Надішли виправлений текст для запитання №{q_id} одним повідомленням (від 20 до 1000 символів)."
+        f"Надішли виправлений текст для запитання №{q_id} одним повідомленням."
     )
     await callback.answer()
 
 
 def _validate_question_text(message: Message) -> tuple[str | None, str | None]:
-    if not message.text:
+    if not message.text or not message.text.strip():
         return None, "Бот приймає лише текстові повідомлення. Напиши, будь ласка, текстом."
-    text = message.text.strip()
-    if len(text) < 20 or len(text) > 1000:
-        return (
-            None,
-            f"Запитання має бути від 20 до 1000 символів. Зараз у ньому {len(text)}. Спробуй ще раз.",
-        )
-    return text, None
+    return message.text.strip(), None
+
+
+@router.message(SchoolkidState.waiting_for_nickname)
+async def schoolkid_save_nickname(message: Message, state: FSMContext) -> None:
+    if not message.text or not message.text.strip():
+        await message.answer("Напиши, будь ласка, свій нік текстом.")
+        return
+
+    nickname = message.text.strip()
+    if len(nickname) > 100:
+        await message.answer("Нік не має перевищувати 100 символів.")
+        return
+
+    await update_user_nickname(message.from_user.id, nickname)
+    await state.clear()
+    await message.answer(
+        f"Чудово, {nickname}! Акаунт школяра зареєстровано ✅\n"
+        "Тепер ти можеш поставити запитання студентам. Тисни «Поставити питання» внизу 👇",
+        reply_markup=get_schoolkid_keyboard(),
+    )
 
 
 @router.message(SchoolkidState.waiting_for_question)
@@ -131,14 +145,6 @@ async def schoolkid_receive_question(message: Message, state: FSMContext) -> Non
         return
 
     user_id = message.from_user.id
-    spam_status = await check_question_spam(user_id, text)
-    if spam_status == "duplicate":
-        await message.answer("Таке запитання ти вже надсилав.")
-        return
-    if spam_status == "spam":
-        await message.answer("Ти надсилаєш запитання надто часто. Зачекай трохи і спробуй знову.")
-        return
-
     data = await state.get_data()
     category = data.get("category")
     if not category:

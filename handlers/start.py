@@ -4,9 +4,10 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from config import ADMIN_IDS
-from database import get_effective_role, get_user, update_user_role
+from database import get_categories, get_effective_role, get_user, update_user_role
+from handlers.schoolkid import SchoolkidState
 from handlers.student import StudentState
-from keyboards.inline import get_start_keyboard
+from keyboards.inline import get_categories_with_done_keyboard, get_start_keyboard
 from keyboards.reply import (
     get_admin_keyboard,
     get_moderator_keyboard,
@@ -24,6 +25,18 @@ GREETING_TEXT = (
     "А студенти — поділитися своїм досвідом і допомогти тим, хто тільки готується вступати.\n"
     "Хто ти?"
 )
+
+
+def _keyboard_for_role(role: str | None):
+    if role == "admin":
+        return get_admin_keyboard()
+    if role == "moderator":
+        return get_moderator_keyboard()
+    if role == "schoolkid":
+        return get_schoolkid_keyboard()
+    if role == "student":
+        return get_student_keyboard()
+    return None
 
 
 @router.message(Command("start"), StateFilter("*"))
@@ -51,28 +64,77 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         return
 
     if role == "schoolkid":
+        nick = user.get("nickname") if user else None
+        if not nick:
+            await state.set_state(SchoolkidState.waiting_for_nickname)
+            await message.answer(
+                "Акаунт школяра активовано! Напиши свій нік (ім’я), який буде вказано у твоєму профілі:"
+            )
+            return
         await message.answer(
-            "Чудово! Тепер ти можеш поставити запитання студентам. Тисни «Поставити питання» внизу 👇",
+            f"Чудово, {nick}! Тепер ти можеш поставити запитання студентам. Тисни «Поставити питання» внизу 👇",
             reply_markup=get_schoolkid_keyboard(),
         )
         return
 
     if role == "student":
-        if user and user.get("student_name") and user.get("categories"):
+        st_name = (user.get("student_name") or user.get("nickname")) if user else None
+        if st_name and user.get("categories"):
             await message.answer(
                 "З поверненням! Коли з’явиться запитання з твоєї категорії, бот надішле його тобі.",
                 reply_markup=get_student_keyboard(),
+            )
+        elif st_name:
+            categories = await get_categories()
+            await state.update_data(name=st_name, selected_cats=[], is_onboarding=True)
+            await state.set_state(StudentState.waiting_for_categories)
+            await message.answer(
+                f"Приємно познайомитися, {st_name}!\n"
+                "Обери категорії, в яких готовий відповідати на запитання. Можна обрати кілька. Коли закінчиш — натисни «Готово».\n"
+                "⚠️ «Гуртожиток» обирай лише тоді, якщо сам жив або живеш у гуртожитку.",
+                reply_markup=get_categories_with_done_keyboard(categories, []),
             )
         else:
             await state.set_state(StudentState.waiting_for_name)
             await message.answer(
                 "Привіт, студенте! 🎓 Дякуємо, що хочеш допомагати школярам.\n"
-                "Давай налаштуємо твій профіль. Напиши ім’я, яке бачитимуть школярі."
+                "Давай налаштуємо твій профіль. Напиши свій нік (ім’я), яке бачитимуть школярі."
             )
         return
 
     # ФВ-1.1, ФВ-1.2, Додаток А 9.1
     await message.answer(GREETING_TEXT, reply_markup=get_start_keyboard())
+
+
+@router.message(Command("cancel"), StateFilter("*"))
+async def cmd_cancel(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    role = await get_effective_role(message.from_user.id)
+    await message.answer("Поточну дію скасовано ✅", reply_markup=_keyboard_for_role(role))
+
+
+@router.message(Command("help"), StateFilter("*"))
+async def cmd_help(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    role = await get_effective_role(message.from_user.id)
+    lines = [
+        "ℹ️ Довідка UniBridge",
+        "/start — головне меню / реєстрація",
+        "/cancel — скасувати поточний ввід",
+        "/help — ця довідка",
+    ]
+    if role == "admin":
+        lines.append("\nРоль: Адміністратор. Використовуй кнопки меню нижче для модерації, керування користувачами, модераторами й налаштувань.")
+    elif role == "moderator":
+        lines.append("\nРоль: Модератор. Перевіряй запитання й відповіді через меню нижче.")
+    elif role == "schoolkid":
+        lines.append("\nРоль: Школяр. Натисни «Поставити питання», щоб надіслати запитання студентам.")
+    elif role == "student":
+        lines.append("\nРоль: Студент. Налаштуй «Мої категорії» і відповідай на запитання школярів.")
+    else:
+        lines.append("\nНатисни /start, щоб обрати роль (школяр або студент). Роль модератора видається адміністратором окремо.")
+
+    await message.answer("\n".join(lines), reply_markup=_keyboard_for_role(role))
 
 
 @router.callback_query(F.data == "role_schoolkid")
@@ -89,10 +151,18 @@ async def choose_schoolkid(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
-    await callback.message.answer(
-        "Чудово! Тепер ти можеш поставити запитання студентам. Тисни «Поставити питання» внизу 👇",
-        reply_markup=get_schoolkid_keyboard(),
-    )
+
+    user = await get_user(user_id)
+    if user and user.get("nickname"):
+        await callback.message.answer(
+            "Чудово! Тепер ти можеш поставити запитання студентам. Тисни «Поставити питання» внизу 👇",
+            reply_markup=get_schoolkid_keyboard(),
+        )
+    else:
+        await state.set_state(SchoolkidState.waiting_for_nickname)
+        await callback.message.answer(
+            "Чудово! Напиши свій нік (ім’я), який буде вказано у твоєму профілі:"
+        )
     await callback.answer()
 
 
@@ -121,15 +191,15 @@ async def choose_student(callback: CallbackQuery, state: FSMContext) -> None:
         await state.set_state(StudentState.waiting_for_name)
         await callback.message.answer(
             "Привіт, студенте! 🎓 Дякуємо, що хочеш допомагати школярам.\n"
-            "Давай налаштуємо твій профіль. Напиши ім’я, яке бачитимуть школярі."
+            "Давай налаштуємо твій профіль. Напиши свій нік (ім’я), яке бачитимуть школярі."
         )
     await callback.answer()
 
 
 @router.message(F.text == "Правила", StateFilter("*"))
-async def show_rules_message(message: Message) -> None:
+async def show_rules_message(message: Message, state: FSMContext) -> None:
+    await state.clear()
     role = await get_effective_role(message.from_user.id)
-    # Матриця прав 3.2: школяр, студент, адміністратор
     if role not in ("schoolkid", "student", "admin"):
         await message.answer("Перегляд правил доступний школярам, студентам та адміністраторам.")
         return

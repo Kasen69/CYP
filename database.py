@@ -29,6 +29,7 @@ async def init_db() -> None:
                 username TEXT,
                 full_name TEXT,
                 role TEXT,
+                nickname TEXT,
                 student_name TEXT,
                 categories TEXT,
                 is_blocked INTEGER DEFAULT 0,
@@ -119,6 +120,26 @@ async def init_db() -> None:
             """
         )
 
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE,
+                nickname TEXT NOT NULL,
+                role TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        await _ensure_columns(
+            db,
+            "users",
+            {
+                "nickname": "TEXT",
+            },
+        )
+
         await _ensure_columns(
             db,
             "questions",
@@ -158,23 +179,65 @@ async def init_db() -> None:
 
 
 async def get_or_create_user(user_id: int, username: str | None, full_name: str | None) -> tuple[str | None, int]:
+    clean_uname = username.lstrip("@").strip().lower() if username else None
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute(
-            "SELECT role, is_blocked FROM users WHERE user_id = ?", (user_id,)
+            "SELECT role, is_blocked, nickname FROM users WHERE user_id = ?", (user_id,)
         ) as cursor:
             row = await cursor.fetchone()
             if row:
+                role, is_blocked, existing_nick = row
+                if role is None and clean_uname and user_id not in ADMIN_IDS:
+                    async with db.execute(
+                        "SELECT id, nickname, role FROM pending_accounts WHERE LOWER(username) = ?",
+                        (clean_uname,),
+                    ) as pc:
+                        prow = await pc.fetchone()
+                    if prow:
+                        p_id, p_nick, p_role = prow
+                        role = p_role
+                        st_name = p_nick if p_role == "student" else None
+                        await db.execute(
+                            """
+                            UPDATE users
+                            SET username = ?, full_name = ?, role = ?,
+                                nickname = COALESCE(nickname, ?),
+                                student_name = COALESCE(student_name, ?)
+                            WHERE user_id = ?
+                            """,
+                            (username, full_name, role, p_nick, st_name, user_id),
+                        )
+                        await db.execute("DELETE FROM pending_accounts WHERE id = ?", (p_id,))
+                        await db.commit()
+                        return role, is_blocked
+
                 await db.execute(
                     "UPDATE users SET username = ?, full_name = ? WHERE user_id = ?",
                     (username, full_name, user_id),
                 )
                 await db.commit()
-                return row[0], row[1]
+                return role, is_blocked
 
         role = "admin" if user_id in ADMIN_IDS else None
+        nickname = None
+        student_name = None
+        if role is None and clean_uname:
+            async with db.execute(
+                "SELECT id, nickname, role FROM pending_accounts WHERE LOWER(username) = ?",
+                (clean_uname,),
+            ) as pc:
+                prow = await pc.fetchone()
+            if prow:
+                p_id, p_nick, p_role = prow
+                role = p_role
+                nickname = p_nick
+                if p_role == "student":
+                    student_name = p_nick
+                await db.execute("DELETE FROM pending_accounts WHERE id = ?", (p_id,))
+
         await db.execute(
-            "INSERT INTO users (user_id, username, full_name, role) VALUES (?, ?, ?, ?)",
-            (user_id, username, full_name, role),
+            "INSERT INTO users (user_id, username, full_name, role, nickname, student_name) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, username, full_name, role, nickname, student_name),
         )
         await db.commit()
         return role, 0
@@ -202,12 +265,74 @@ async def update_user_role(user_id: int, role: str | None) -> None:
         await db.commit()
 
 
+async def update_user_nickname(user_id: int, nickname: str) -> None:
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute(
+            """
+            UPDATE users
+            SET nickname = ?,
+                student_name = CASE WHEN role = 'student' THEN COALESCE(student_name, ?) ELSE student_name END
+            WHERE user_id = ?
+            """,
+            (nickname, nickname, user_id),
+        )
+        await db.commit()
+
+
+async def find_user_by_identifier(identifier: str) -> dict | None:
+    """Find user by numeric Telegram ID or @username / nickname."""
+    raw = identifier.strip()
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        if raw.isdigit():
+            async with db.execute("SELECT * FROM users WHERE user_id = ?", (int(raw),)) as c:
+                row = await c.fetchone()
+                if row:
+                    return dict(row)
+        clean = raw.lstrip("@").strip().lower()
+        async with db.execute(
+            "SELECT * FROM users WHERE LOWER(username) = ? OR LOWER(nickname) = ? LIMIT 1",
+            (clean, clean),
+        ) as c:
+            row = await c.fetchone()
+            return dict(row) if row else None
+
+
+async def upsert_pending_account(username: str, nickname: str, role: str) -> None:
+    clean = username.lstrip("@").strip().lower()
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute(
+            """
+            INSERT INTO pending_accounts (username, nickname, role, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(username) DO UPDATE SET
+                nickname = excluded.nickname,
+                role = excluded.role
+            """,
+            (clean, nickname, role, utc_now().isoformat()),
+        )
+        await db.commit()
+
+
+async def get_pending_accounts() -> list[dict]:
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM pending_accounts ORDER BY id DESC") as c:
+            return [dict(r) for r in await c.fetchall()]
+
+
+async def delete_pending_account(pending_id: int) -> None:
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("DELETE FROM pending_accounts WHERE id = ?", (pending_id,))
+        await db.commit()
+
+
 async def update_student_profile(user_id: int, student_name: str, categories: list[str]) -> None:
     cats_str = ",".join(categories)
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute(
-            "UPDATE users SET role = 'student', student_name = ?, categories = ? WHERE user_id = ?",
-            (student_name, cats_str, user_id),
+            "UPDATE users SET role = 'student', nickname = COALESCE(nickname, ?), student_name = ?, categories = ? WHERE user_id = ?",
+            (student_name, student_name, cats_str, user_id),
         )
         await db.commit()
 

@@ -36,7 +36,8 @@ async def _is_mod_or_admin(user_id: int) -> str | None:
 
 
 @router.message(F.text == "Запитання на перевірку", StateFilter("*"))
-async def list_pending_questions(message: Message) -> None:
+async def list_pending_questions(message: Message, state: FSMContext) -> None:
+    await state.clear()
     role = await _is_mod_or_admin(message.from_user.id)
     if not role:
         await message.answer("Доступ заборонено.")
@@ -80,7 +81,8 @@ async def list_pending_questions(message: Message) -> None:
 
 
 @router.message(F.text == "Відповіді на перевірку", StateFilter("*"))
-async def list_pending_answers(message: Message) -> None:
+async def list_pending_answers(message: Message, state: FSMContext) -> None:
+    await state.clear()
     role = await _is_mod_or_admin(message.from_user.id)
     if not role:
         await message.answer("Доступ заборонено.")
@@ -153,7 +155,8 @@ async def _build_statuses_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup
 
 
 @router.message(F.text == "Статуси запитань", StateFilter("*"))
-async def list_question_statuses(message: Message) -> None:
+async def list_question_statuses(message: Message, state: FSMContext) -> None:
+    await state.clear()
     role = await _is_mod_or_admin(message.from_user.id)
     if not role:
         await message.answer("Доступ заборонено.")

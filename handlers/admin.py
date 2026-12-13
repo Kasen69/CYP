@@ -7,24 +7,30 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from config import ADMIN_IDS, DB_NAME
 from database import (
+    delete_pending_account,
     delete_user_data,
+    find_user_by_identifier,
     get_categories,
     get_int_setting,
     get_or_create_user,
+    get_pending_accounts,
     get_setting,
     get_user,
     set_categories,
     set_setting,
     set_user_blocked,
+    update_user_nickname,
     update_user_role,
+    upsert_pending_account,
 )
-from keyboards.reply import get_moderator_keyboard
+from keyboards.reply import get_moderator_keyboard, get_schoolkid_keyboard, get_student_keyboard
 
 router = Router()
 
 
 class AdminState(StatesGroup):
     waiting_for_new_mod_id = State()
+    waiting_for_reg_nick = State()
     waiting_for_new_category = State()
     waiting_for_setting_value = State()
 
@@ -33,10 +39,29 @@ def _is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
 
-# ---------- Статистика (ФВ-6.5, Додаток А 9.7) ----------
+def _cancel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="❌ Скасувати", callback_data="adm_cancel_state")]]
+    )
+
+
+@router.callback_query(F.data == "adm_cancel_state")
+async def admin_cancel_state(callback: CallbackQuery, state: FSMContext) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Доступ заборонено.", show_alert=True)
+        return
+    await state.clear()
+    await callback.message.edit_text("Дію скасовано ✅")
+    await callback.answer()
+
+
+# =====================================================================
+# ГОЛОВНІ ПУНКТИ МЕНЮ (обов'язково вище за AdminState-обробники!)
+# =====================================================================
 
 @router.message(F.text == "Статистика", StateFilter("*"))
-async def admin_stats(message: Message) -> None:
+async def admin_stats(message: Message, state: FSMContext) -> None:
+    await state.clear()
     if not _is_admin(message.from_user.id):
         await message.answer("Доступ заборонено.")
         return
@@ -79,7 +104,39 @@ async def admin_stats(message: Message) -> None:
     )
 
 
-# ---------- Користувачі (ФВ-6.3, НФВ-4) ----------
+@router.message(F.text == "Користувачі", StateFilter("*"))
+async def admin_users_list(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    if not _is_admin(message.from_user.id):
+        await message.answer("Доступ заборонено.")
+        return
+    text, kb = await _build_users_page(0)
+    await message.answer(text, reply_markup=kb)
+
+
+@router.message(F.text == "Керування модераторами", StateFilter("*"))
+async def admin_mods_menu(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    if not _is_admin(message.from_user.id):
+        await message.answer("Доступ заборонено.")
+        return
+    text, kb = await _build_mods_menu()
+    await message.answer(text, reply_markup=kb)
+
+
+@router.message(F.text == "Налаштування", StateFilter("*"))
+async def admin_settings_menu(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    if not _is_admin(message.from_user.id):
+        await message.answer("Доступ заборонено.")
+        return
+    text, kb = await _build_settings_menu()
+    await message.answer(text, reply_markup=kb)
+
+
+# =====================================================================
+# КОРИСТУВАЧІ ТА РЕЄСТРАЦІЯ АКАУНТІВ (ФВ-6.3, НФВ-4)
+# =====================================================================
 
 async def _build_users_page(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     page_size = 10
@@ -89,7 +146,7 @@ async def _build_users_page(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
             total = (await c.fetchone())[0]
         async with db.execute(
             """
-            SELECT user_id, username, full_name, role, student_name, is_blocked
+            SELECT user_id, username, full_name, role, nickname, student_name, is_blocked
             FROM users
             ORDER BY created_at DESC
             LIMIT ? OFFSET ?
@@ -98,12 +155,17 @@ async def _build_users_page(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
         ) as cursor:
             rows = await cursor.fetchall()
 
-    if not rows:
-        return "Користувачів ще немає.", InlineKeyboardMarkup(inline_keyboard=[])
+    pending = await get_pending_accounts()
+    buttons = [
+        [InlineKeyboardButton(text="➕ Зареєструвати акаунт", callback_data="adm_reg_account")]
+    ]
+    if pending:
+        buttons.append(
+            [InlineKeyboardButton(text=f"⏳ Очікують входу ({len(pending)})", callback_data="adm_pending_list")]
+        )
 
-    buttons = []
-    for uid, username, full_name, role, st_name, blocked in rows:
-        label_name = st_name or full_name or (f"@{username}" if username else str(uid))
+    for uid, username, full_name, role, nick, st_name, blocked in rows:
+        label_name = nick or st_name or full_name or (f"@{username}" if username else str(uid))
         role_label = role or "без ролі"
         ban_mark = " 🚫" if blocked else ""
         buttons.append(
@@ -123,16 +185,8 @@ async def _build_users_page(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     if nav:
         buttons.append(nav)
 
-    return f"👥 Користувачі (всього: {total}):", InlineKeyboardMarkup(inline_keyboard=buttons)
-
-
-@router.message(F.text == "Користувачі", StateFilter("*"))
-async def admin_users_list(message: Message) -> None:
-    if not _is_admin(message.from_user.id):
-        await message.answer("Доступ заборонено.")
-        return
-    text, kb = await _build_users_page(0)
-    await message.answer(text, reply_markup=kb)
+    header = f"👥 Користувачі (всього: {total}):" if rows else "Користувачів у боті ще немає."
+    return header, InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 @router.callback_query(F.data.startswith("adm_users_page_"))
@@ -146,12 +200,177 @@ async def admin_users_paginate(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+@router.callback_query(F.data == "adm_pending_list")
+async def admin_pending_list(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Доступ заборонено.", show_alert=True)
+        return
+    pending = await get_pending_accounts()
+    if not pending:
+        text, kb = await _build_users_page(0)
+        await callback.message.edit_text(text, reply_markup=kb)
+        await callback.answer("Немає очікуючих акаунтів.")
+        return
+
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text=f"❌ {p['nickname']} (@{p['username']}) [{p['role']}]",
+                callback_data=f"adm_pending_del_{p['id']}",
+            )
+        ]
+        for p in pending
+    ]
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_users_page_0")])
+    await callback.message.edit_text(
+        "⏳ Попередньо зареєстровані акаунти (активуються при першому /start користувача):\nНатисни, щоб видалити:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm_pending_del_"))
+async def admin_pending_delete(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Доступ заборонено.", show_alert=True)
+        return
+    pid = int(callback.data.split("_")[3])
+    await delete_pending_account(pid)
+    await callback.answer("Видалено.")
+    await admin_pending_list(callback)
+
+
+@router.callback_query(F.data == "adm_reg_account")
+async def admin_register_account_prompt(callback: CallbackQuery, state: FSMContext) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Доступ заборонено.", show_alert=True)
+        return
+    await state.set_state(AdminState.waiting_for_reg_nick)
+    await callback.message.answer(
+        "Введи нік користувача (@username або Telegram ID).\n"
+        "Якщо вкажеш @username, акаунт автоматично прив’яжеться, коли людина натисне /start.",
+        reply_markup=_cancel_kb(),
+    )
+    await callback.answer()
+
+
+@router.message(AdminState.waiting_for_reg_nick)
+async def admin_register_account_nick(message: Message, state: FSMContext) -> None:
+    if not _is_admin(message.from_user.id):
+        await state.clear()
+        return
+    raw = (message.text or "").strip()
+    if not raw or len(raw) > 100:
+        await message.answer("Введи коректний нік, @username або Telegram ID.", reply_markup=_cancel_kb())
+        return
+
+    await state.update_data(reg_identifier=raw)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🎒 Школяр", callback_data="adm_reg_role_schoolkid"),
+                InlineKeyboardButton(text="🎓 Студент", callback_data="adm_reg_role_student"),
+            ],
+            [InlineKeyboardButton(text="🛡 Модератор", callback_data="adm_reg_role_moderator")],
+            [InlineKeyboardButton(text="❌ Скасувати", callback_data="adm_cancel_state")],
+        ]
+    )
+    await message.answer(f"Обери роль для «{raw}»:", reply_markup=kb)
+
+
+async def _notify_assigned_role(bot, user_id: int, role: str, nickname: str | None = None) -> None:
+    try:
+        if role == "moderator":
+            await bot.send_message(
+                user_id,
+                "Тебе призначено модератором UniBridge. Тепер тобі надходитимуть запитання і відповіді на перевірку.",
+                reply_markup=get_moderator_keyboard(),
+            )
+        elif role == "schoolkid":
+            await bot.send_message(
+                user_id,
+                f"Твій акаунт ({nickname or 'школяр'}) активовано з роллю «Школяр» ✅",
+                reply_markup=get_schoolkid_keyboard(),
+            )
+        elif role == "student":
+            await bot.send_message(
+                user_id,
+                f"Твій акаунт ({nickname or 'студент'}) активовано з роллю «Студент» ✅ Натисни /start, щоб обрати категорії.",
+                reply_markup=get_student_keyboard(),
+            )
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("adm_reg_role_"))
+async def admin_register_account_role(callback: CallbackQuery, state: FSMContext) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Доступ заборонено.", show_alert=True)
+        return
+
+    chosen_role = callback.data.removeprefix("adm_reg_role_")
+    if chosen_role not in ("schoolkid", "student", "moderator"):
+        await callback.answer("Некоректна роль.", show_alert=True)
+        return
+
+    data = await state.get_data()
+    raw = data.get("reg_identifier", "").strip()
+    if not raw:
+        await state.clear()
+        await callback.answer("Сесія реєстрації застаріла. Спробуй ще раз.", show_alert=True)
+        return
+
+    existing = await find_user_by_identifier(raw)
+    await state.clear()
+
+    if existing:
+        uid = existing["user_id"]
+        if uid in ADMIN_IDS:
+            await callback.message.edit_text("Цей користувач уже є адміністратором у конфігурації.")
+            await callback.answer()
+            return
+        nick = existing.get("nickname") or raw.lstrip("@")
+        await update_user_role(uid, chosen_role)
+        await update_user_nickname(uid, nick)
+        await _notify_assigned_role(callback.bot, uid, chosen_role, nick)
+        await callback.message.edit_text(
+            f"Користувача {nick} (ID: {uid}) оновлено з роллю «{chosen_role}» ✅"
+        )
+        await callback.answer()
+        return
+
+    if raw.isdigit():
+        uid = int(raw)
+        if uid in ADMIN_IDS:
+            await callback.message.edit_text("Цей користувач уже є адміністратором у конфігурації.")
+            await callback.answer()
+            return
+        await get_or_create_user(uid, None, None)
+        await update_user_role(uid, chosen_role)
+        await update_user_nickname(uid, raw)
+        await _notify_assigned_role(callback.bot, uid, chosen_role, raw)
+        await callback.message.edit_text(
+            f"Акаунт (ID: {uid}) зареєстровано з роллю «{chosen_role}» ✅"
+        )
+        await callback.answer()
+        return
+
+    clean_nick = raw.lstrip("@").strip()
+    await upsert_pending_account(clean_nick, clean_nick, chosen_role)
+    await callback.message.edit_text(
+        f"Акаунт «{clean_nick}» (@{clean_nick}) зареєстровано з роллю «{chosen_role}» ✅\n"
+        "Роль і нік автоматично активуються, коли користувач натисне /start у боті."
+    )
+    await callback.answer()
+
+
 def _format_user_card(user: dict) -> tuple[str, InlineKeyboardMarkup]:
     uid = user["user_id"]
     role = "admin" if uid in ADMIN_IDS else (user["role"] or "не обрано")
     blocked = bool(user["is_blocked"])
     lines = [
         f"👤 Користувач {uid}",
+        f"Нік: {user.get('nickname') or '—'}",
         f"Ім’я в Telegram: {user.get('full_name') or '—'}",
         f"Username: @{user['username']}" if user.get("username") else "Username: —",
         f"Роль: {role}",
@@ -164,6 +383,7 @@ def _format_user_card(user: dict) -> tuple[str, InlineKeyboardMarkup]:
     rows = []
     if uid not in ADMIN_IDS:
         block_btn_text = "🔓 Розблокувати" if blocked else "🔒 Заблокувати"
+        rows.append([InlineKeyboardButton(text="🔄 Змінити роль", callback_data=f"adm_set_role_{uid}")])
         rows.append([InlineKeyboardButton(text=block_btn_text, callback_data=f"adm_toggle_block_{uid}")])
         rows.append([InlineKeyboardButton(text="🗑 Видалити дані", callback_data=f"adm_del_user_{uid}")])
     rows.append([InlineKeyboardButton(text="⬅️ До списку", callback_data="adm_users_page_0")])
@@ -183,6 +403,49 @@ async def admin_user_detail(callback: CallbackQuery) -> None:
     text, kb = _format_user_card(user)
     await callback.message.edit_text(text, reply_markup=kb)
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm_set_role_"))
+async def admin_user_role_menu(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Доступ заборонено.", show_alert=True)
+        return
+    uid = int(callback.data.split("_")[3])
+    if uid in ADMIN_IDS:
+        await callback.answer("Роль адміністратора задається в конфігурації.", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🎒 Школяр", callback_data=f"adm_chrole_{uid}_schoolkid"),
+                InlineKeyboardButton(text="🎓 Студент", callback_data=f"adm_chrole_{uid}_student"),
+            ],
+            [
+                InlineKeyboardButton(text="🛡 Модератор", callback_data=f"adm_chrole_{uid}_moderator"),
+                InlineKeyboardButton(text="Скинути роль", callback_data=f"adm_chrole_{uid}_none"),
+            ],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"adm_user_{uid}")],
+        ]
+    )
+    await callback.message.edit_text(f"Обери нову роль для користувача {uid}:", reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm_chrole_"))
+async def admin_user_role_apply(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Доступ заборонено.", show_alert=True)
+        return
+    parts = callback.data.split("_")
+    uid = int(parts[2])
+    new_role = None if parts[3] == "none" else parts[3]
+    await update_user_role(uid, new_role)
+    user = await get_user(uid)
+    if new_role:
+        await _notify_assigned_role(callback.bot, uid, new_role, user.get("nickname") if user else None)
+    text, kb = _format_user_card(user)
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer("Роль оновлено ✅")
 
 
 @router.callback_query(F.data.startswith("adm_toggle_block_"))
@@ -243,23 +506,32 @@ async def admin_delete_user_execute(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-# ---------- Керування модераторами (ФВ-6.4) ----------
+# =====================================================================
+# КЕРУВАННЯ МОДЕРАТОРАМИ (ФВ-6.4)
+# =====================================================================
 
 async def _build_mods_menu() -> tuple[str, InlineKeyboardMarkup]:
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute(
-            "SELECT user_id, username, full_name FROM users WHERE role = 'moderator'"
+            "SELECT user_id, username, full_name, nickname FROM users WHERE role = 'moderator'"
         ) as c:
             mods = await c.fetchall()
+
+    pending_mods = [p for p in await get_pending_accounts() if p["role"] == "moderator"]
 
     lines = ["🛡 Керування модераторами\n"]
     if mods:
         lines.append("Поточні модератори:")
-        for uid, uname, fname in mods:
-            tag = f"@{uname}" if uname else (fname or "")
+        for uid, uname, fname, nick in mods:
+            tag = f"@{uname}" if uname else (nick or fname or "")
             lines.append(f"• {uid} ({tag})")
     else:
         lines.append("Модераторів ще не призначено.")
+
+    if pending_mods:
+        lines.append("\nОчікують входу в бот:")
+        for p in pending_mods:
+            lines.append(f"• @{p['username']} ({p['nickname']})")
 
     buttons = [
         [InlineKeyboardButton(text="➕ Призначити модератора", callback_data="adm_mod_add")],
@@ -268,15 +540,6 @@ async def _build_mods_menu() -> tuple[str, InlineKeyboardMarkup]:
         [InlineKeyboardButton(text="⚠️ Порушення", callback_data="adm_mod_reports")],
     ]
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
-
-
-@router.message(F.text == "Керування модераторами", StateFilter("*"))
-async def admin_mods_menu(message: Message) -> None:
-    if not _is_admin(message.from_user.id):
-        await message.answer("Доступ заборонено.")
-        return
-    text, kb = await _build_mods_menu()
-    await message.answer(text, reply_markup=kb)
 
 
 @router.callback_query(F.data == "adm_mods_back")
@@ -296,42 +559,11 @@ async def admin_mod_add_prompt(callback: CallbackQuery, state: FSMContext) -> No
         return
     await state.set_state(AdminState.waiting_for_new_mod_id)
     await callback.message.answer(
-        "Введи Telegram ID користувача, якого потрібно призначити модератором:"
+        "Введи Telegram ID або @username / нік користувача, якого потрібно призначити модератором\n"
+        "(для скасування натисни кнопку нижче або /cancel):",
+        reply_markup=_cancel_kb(),
     )
     await callback.answer()
-
-
-@router.message(AdminState.waiting_for_new_mod_id)
-async def admin_mod_add_execute(message: Message, state: FSMContext) -> None:
-    if not _is_admin(message.from_user.id):
-        await state.clear()
-        return
-
-    raw = (message.text or "").strip()
-    if not raw.isdigit():
-        await message.answer("Telegram ID має складатися лише з цифр. Спробуй ще раз.")
-        return
-
-    target_id = int(raw)
-    if target_id in ADMIN_IDS:
-        await state.clear()
-        await message.answer("Цей користувач уже є адміністратором у конфігурації.")
-        return
-
-    await get_or_create_user(target_id, None, None)
-    await update_user_role(target_id, "moderator")
-    await state.clear()
-
-    try:
-        await message.bot.send_message(
-            target_id,
-            "Тебе призначено модератором UniBridge. Тепер тобі надходитимуть запитання і відповіді на перевірку.",
-            reply_markup=get_moderator_keyboard(),
-        )
-    except Exception:
-        pass
-
-    await message.answer(f"Користувача {target_id} призначено модератором ✅")
 
 
 @router.callback_query(F.data == "adm_mod_remove_list")
@@ -341,7 +573,7 @@ async def admin_mod_remove_list(callback: CallbackQuery) -> None:
         return
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute(
-            "SELECT user_id, username, full_name FROM users WHERE role = 'moderator'"
+            "SELECT user_id, username, full_name, nickname FROM users WHERE role = 'moderator'"
         ) as c:
             mods = await c.fetchall()
 
@@ -352,11 +584,11 @@ async def admin_mod_remove_list(callback: CallbackQuery) -> None:
     buttons = [
         [
             InlineKeyboardButton(
-                text=f"Зняти: {uid} ({f'@{uname}' if uname else (fname or '')})",
+                text=f"Зняти: {uid} ({f'@{uname}' if uname else (nick or fname or '')})",
                 callback_data=f"adm_mod_rm_{uid}",
             )
         ]
-        for uid, uname, fname in mods
+        for uid, uname, fname, nick in mods
     ]
     buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_mods_back")])
     await callback.message.edit_text(
@@ -452,7 +684,9 @@ async def admin_mod_reports(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-# ---------- Налаштування (ФВ-6.6) ----------
+# =====================================================================
+# НАЛАШТУВАННЯ (ФВ-6.6)
+# =====================================================================
 
 async def _build_settings_menu() -> tuple[str, InlineKeyboardMarkup]:
     cats = await get_categories()
@@ -486,15 +720,6 @@ async def _build_settings_menu() -> tuple[str, InlineKeyboardMarkup]:
         ]
     )
     return text, kb
-
-
-@router.message(F.text == "Налаштування", StateFilter("*"))
-async def admin_settings_menu(message: Message) -> None:
-    if not _is_admin(message.from_user.id):
-        await message.answer("Доступ заборонено.")
-        return
-    text, kb = await _build_settings_menu()
-    await message.answer(text, reply_markup=kb)
 
 
 @router.callback_query(F.data == "adm_set_back")
@@ -532,29 +757,8 @@ async def admin_cat_add_prompt(callback: CallbackQuery, state: FSMContext) -> No
         await callback.answer("Доступ заборонено.", show_alert=True)
         return
     await state.set_state(AdminState.waiting_for_new_category)
-    await callback.message.answer("Введи назву нової категорії:")
+    await callback.message.answer("Введи назву нової категорії:", reply_markup=_cancel_kb())
     await callback.answer()
-
-
-@router.message(AdminState.waiting_for_new_category)
-async def admin_cat_add_execute(message: Message, state: FSMContext) -> None:
-    if not _is_admin(message.from_user.id):
-        await state.clear()
-        return
-    name = (message.text or "").strip()
-    if not name or len(name) > 50:
-        await message.answer("Назва категорії має бути від 1 до 50 символів.")
-        return
-
-    cats = await get_categories()
-    if name in cats:
-        await message.answer("Така категорія вже існує.")
-        return
-
-    cats.append(name)
-    await set_categories(cats)
-    await state.clear()
-    await message.answer(f"Категорію «{name}» додано ✅")
 
 
 @router.callback_query(F.data.startswith("adm_cat_del_"))
@@ -601,8 +805,79 @@ async def admin_setting_edit_prompt(callback: CallbackQuery, state: FSMContext) 
     current = await get_setting(key, "")
     await state.update_data(setting_key=key, is_int=is_int)
     await state.set_state(AdminState.waiting_for_setting_value)
-    await callback.message.answer(f"Поточне значення:\n{current}\n\n{prompt_text}")
+    await callback.message.answer(f"Поточне значення:\n{current}\n\n{prompt_text}", reply_markup=_cancel_kb())
     await callback.answer()
+
+
+# =====================================================================
+# ТЕКСТОВІ FSM-ОБРОБНИКИ (завжди в кінці роутера, після меню!)
+# =====================================================================
+
+@router.message(AdminState.waiting_for_new_mod_id)
+async def admin_mod_add_execute(message: Message, state: FSMContext) -> None:
+    if not _is_admin(message.from_user.id):
+        await state.clear()
+        return
+
+    raw = (message.text or "").strip()
+    if not raw:
+        await message.answer("Введи Telegram ID або @username користувача.", reply_markup=_cancel_kb())
+        return
+
+    existing = await find_user_by_identifier(raw)
+    if existing:
+        target_id = existing["user_id"]
+        if target_id in ADMIN_IDS:
+            await state.clear()
+            await message.answer("Цей користувач уже є адміністратором у конфігурації.")
+            return
+        await update_user_role(target_id, "moderator")
+        await state.clear()
+        await _notify_assigned_role(message.bot, target_id, "moderator", existing.get("nickname"))
+        await message.answer(f"Користувача {target_id} ({raw}) призначено модератором ✅")
+        return
+
+    if raw.isdigit():
+        target_id = int(raw)
+        if target_id in ADMIN_IDS:
+            await state.clear()
+            await message.answer("Цей користувач уже є адміністратором у конфігурації.")
+            return
+        await get_or_create_user(target_id, None, None)
+        await update_user_role(target_id, "moderator")
+        await state.clear()
+        await _notify_assigned_role(message.bot, target_id, "moderator")
+        await message.answer(f"Користувача {target_id} призначено модератором ✅")
+        return
+
+    clean_nick = raw.lstrip("@").strip()
+    await upsert_pending_account(clean_nick, clean_nick, "moderator")
+    await state.clear()
+    await message.answer(
+        f"Акаунт @{clean_nick} додано як модератора ✅\n"
+        "Права модератора активуються автоматично, коли користувач натисне /start у боті."
+    )
+
+
+@router.message(AdminState.waiting_for_new_category)
+async def admin_cat_add_execute(message: Message, state: FSMContext) -> None:
+    if not _is_admin(message.from_user.id):
+        await state.clear()
+        return
+    name = (message.text or "").strip()
+    if not name or len(name) > 50:
+        await message.answer("Назва категорії має бути від 1 до 50 символів.", reply_markup=_cancel_kb())
+        return
+
+    cats = await get_categories()
+    if name in cats:
+        await message.answer("Така категорія вже існує.", reply_markup=_cancel_kb())
+        return
+
+    cats.append(name)
+    await set_categories(cats)
+    await state.clear()
+    await message.answer(f"Категорію «{name}» додано ✅")
 
 
 @router.message(AdminState.waiting_for_setting_value)
@@ -612,7 +887,7 @@ async def admin_setting_edit_save(message: Message, state: FSMContext) -> None:
         return
 
     if not message.text or not message.text.strip():
-        await message.answer("Введи нове значення текстом.")
+        await message.answer("Введи нове значення текстом.", reply_markup=_cancel_kb())
         return
 
     val = message.text.strip()
@@ -622,11 +897,11 @@ async def admin_setting_edit_save(message: Message, state: FSMContext) -> None:
 
     if is_int:
         if not val.isdigit():
-            await message.answer("Потрібно ввести ціле невід’ємне число.")
+            await message.answer("Потрібно ввести ціле невід’ємне число.", reply_markup=_cancel_kb())
             return
         num = int(val)
         if key != "question_cooldown_seconds" and num < 1:
-            await message.answer("Значення має бути >= 1.")
+            await message.answer("Значення має бути >= 1.", reply_markup=_cancel_kb())
             return
 
     await set_setting(key, val)
